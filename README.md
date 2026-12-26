@@ -21,6 +21,15 @@ The hotkey is the smoother option. An add-on cannot stop ReShade from writing it
 
 The hotkey captures before the ReShade overlay is drawn, provided at least one effect is enabled. Otherwise anything ReShade draws on top (e.g. its FPS counter) is part of the image.
 
+### Clipboard
+
+Set "Copy to clipboard" to have the AVIF file ready to paste into a folder, chat or website after it was saved:
+
+* **Latest screenshot** replaces whatever is on the clipboard.
+* **Collect screenshots** adds to the screenshots already on there, so that they can all be pasted at once. Copying anything else starts over.
+
+Windows can only hold a single item on the clipboard, so collecting works by copying a list of files. This also means that screenshots do not show up in the clipboard history (<kbd>Win</kbd>+<kbd>V</kbd>), which does not support files.
+
 ## Settings
 
 | Setting | Default | Notes |

@@ -9,6 +9,7 @@
 #include "avif_writer.hpp"
 
 #include <ShlObj.h>
+#include <shellapi.h>
 #include <Shlwapi.h>
 
 #include <algorithm>
@@ -32,6 +33,7 @@ namespace
 	constexpr size_t max_pending_jobs = 6;
 
 	enum color_override : int { override_auto, override_srgb, override_pq, override_hlg };
+	enum clipboard_mode : int { clipboard_off, clipboard_latest, clipboard_collect };
 	enum hotkey_modifier : int { modifier_ctrl = 0x100, modifier_shift = 0x200, modifier_alt = 0x400 };
 
 	struct config
@@ -41,6 +43,7 @@ namespace
 		bool hdr_only = false;
 		int hotkey = 0;               // Virtual key code combined with 'hotkey_modifier' flags, or zero to disable
 		int color_space = override_auto;
+		int clipboard = clipboard_off;
 		avif_writer::settings encoder;
 	};
 
@@ -50,6 +53,7 @@ namespace
 		avif_writer::settings settings;
 		std::wstring path;
 		std::wstring delete_after; // Empty to keep
+		int clipboard = clipboard_off;
 	};
 
 	// Only accessed on the thread presenting
@@ -100,6 +104,7 @@ static void load_config()
 	get("HDROnly", s_config.hdr_only);
 	get("Hotkey", s_config.hotkey);
 	get("ColorSpace", s_config.color_space);
+	get("Clipboard", s_config.clipboard);
 	get("Quality", s_config.encoder.quality);
 	get("Speed", s_config.encoder.speed);
 	get("HDRBitDepth", s_config.encoder.hdr_bit_depth);
@@ -115,6 +120,7 @@ static void save_config()
 	set("HDROnly", s_config.hdr_only);
 	set("Hotkey", s_config.hotkey);
 	set("ColorSpace", s_config.color_space);
+	set("Clipboard", s_config.clipboard);
 	set("Quality", s_config.encoder.quality);
 	set("Speed", s_config.encoder.speed);
 	set("HDRBitDepth", s_config.encoder.hdr_bit_depth);
@@ -170,6 +176,71 @@ static bool write_file(const std::wstring &path, const std::vector<uint8_t> &dat
 	return success;
 }
 
+static std::vector<std::wstring> get_clipboard_files()
+{
+	std::vector<std::wstring> files;
+	if (const HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP)))
+	{
+		const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+		for (UINT i = 0; i < count; ++i)
+		{
+			std::wstring file(DragQueryFileW(drop, i, nullptr, 0) + 1, L'\0'); // Includes space for the null-terminator
+			file.resize(DragQueryFileW(drop, i, &file[0], static_cast<UINT>(file.size())));
+			files.push_back(std::move(file));
+		}
+	}
+	return files;
+}
+static bool set_clipboard_files(const std::vector<std::wstring> &files)
+{
+	std::wstring list;
+	for (const std::wstring &file : files)
+		(list += file) += L'\0';
+	list += L'\0';
+
+	const HGLOBAL handle = GlobalAlloc(GHND, sizeof(DROPFILES) + list.size() * sizeof(WCHAR));
+	if (handle == nullptr)
+		return false;
+	const auto drop = static_cast<DROPFILES *>(GlobalLock(handle));
+	if (drop != nullptr)
+	{
+		drop->pFiles = sizeof(DROPFILES);
+		drop->fWide = TRUE;
+		std::memcpy(drop + 1, list.data(), list.size() * sizeof(WCHAR));
+		GlobalUnlock(handle);
+
+		// The clipboard takes over ownership of the memory on success
+		if (EmptyClipboard() && SetClipboardData(CF_HDROP, handle) != nullptr)
+			return true;
+	}
+	GlobalFree(handle);
+	return false;
+}
+
+/// Puts the file on the clipboard and returns the number of files on there now, or zero on failure.
+static size_t copy_to_clipboard(const std::wstring &path, bool collect)
+{
+	static std::vector<std::wstring> collected; // Only accessed on the worker thread
+
+	// Another application may be using the clipboard at the moment, so try a few times
+	bool opened = false;
+	for (int i = 0; i < 20 && !(opened = OpenClipboard(nullptr) != FALSE); ++i)
+		Sleep(25);
+	if (!opened)
+		return 0;
+
+	// The clipboard can only hold a single item, but that can be a list of files, so extend it if it is still the one from the last screenshot
+	if (!collect || get_clipboard_files() != collected)
+		collected.clear();
+	collected.erase(std::remove_if(collected.begin(), collected.end(),
+		[&path](const std::wstring &file) { return file == path || !PathFileExistsW(file.c_str()); }), collected.end());
+	collected.push_back(path);
+
+	const bool success = set_clipboard_files(collected);
+	CloseClipboard();
+	return success ? collected.size() : 0;
+}
+
 static void process_job(const job &job)
 {
 	const auto start = std::chrono::steady_clock::now();
@@ -192,11 +263,19 @@ static void process_job(const job &job)
 	if (!job.delete_after.empty() && !DeleteFileW(job.delete_after.c_str()))
 		reshade::log::message(reshade::log::level::warning, ("Failed to delete '" + to_utf8(job.delete_after) + "'.").c_str());
 
-	char details[128];
+	const size_t clipboard_count = job.clipboard != clipboard_off ? copy_to_clipboard(job.path, job.clipboard == clipboard_collect) : 0;
+	if (job.clipboard != clipboard_off && clipboard_count == 0)
+		reshade::log::message(reshade::log::level::warning, "Failed to copy AVIF screenshot to the clipboard.");
+
+	char details[160];
 	const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
 	int length = std::snprintf(details, sizeof(details), " (%s, %.1f MB, %.1f s", job.frame.is_hdr() ? "HDR" : "SDR", result.data.size() / 1000000.0, duration.count() / 1000.0);
 	if (result.max_cll != 0)
 		length += std::snprintf(details + length, sizeof(details) - length, ", peak %u nits", static_cast<unsigned int>(result.max_cll));
+	if (clipboard_count == 1)
+		length += std::snprintf(details + length, sizeof(details) - length, ", copied to clipboard");
+	else if (clipboard_count > 1)
+		length += std::snprintf(details + length, sizeof(details) - length, ", %u screenshots on clipboard", static_cast<unsigned int>(clipboard_count));
 	std::snprintf(details + length, sizeof(details) - length, ")");
 	set_status(false, "Saved '" + path + '\'' + details);
 }
@@ -398,6 +477,7 @@ static void capture_to_new_file(api::effect_runtime *runtime)
 
 	job.path = get_screenshot_directory(runtime) + PathFindFileNameW(exe_path) + suffix;
 	job.settings = s_config.encoder;
+	job.clipboard = s_config.clipboard;
 	enqueue_job(std::move(job));
 }
 
@@ -432,6 +512,7 @@ static void on_screenshot(api::effect_runtime *runtime, const char *path)
 	const std::wstring original_path = to_wide(path);
 	job.path = original_path.substr(0, PathFindExtensionW(original_path.c_str()) - original_path.c_str()) + L".avif";
 	job.settings = s_config.encoder;
+	job.clipboard = s_config.clipboard;
 	if (s_config.delete_original)
 		job.delete_after = original_path;
 	enqueue_job(std::move(job));
@@ -579,6 +660,11 @@ static void draw_settings(api::effect_runtime *runtime)
 	ImGui::EndDisabled();
 	modified |= ImGui::Checkbox("Only when the game outputs HDR", &s_config.hdr_only);
 	modified |= draw_hotkey_setting(runtime);
+	modified |= ImGui::Combo("Copy to clipboard", &s_config.clipboard, "Off\0" "Latest screenshot\0" "Collect screenshots\0");
+	ImGui::SetItemTooltip(
+		"Copies the AVIF file, which can then be pasted into folders, chats, ...\n"
+		"\"Latest screenshot\" replaces the previous one.\n"
+		"\"Collect screenshots\" adds to the previous ones, to paste them all at once. Copy anything else to start over.");
 
 	ImGui::SeparatorText("Encoding");
 

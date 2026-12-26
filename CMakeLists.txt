@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(reshade-avif-screenshot VERSION 1.0.1 LANGUAGES C CXX)
+project(reshade-avif-screenshot VERSION 1.1.0 LANGUAGES C CXX)
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 4)
 	set(ADDON_SUFFIX ".addon32")
